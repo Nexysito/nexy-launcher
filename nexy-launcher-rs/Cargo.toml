@@ -1,0 +1,61 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/nexy-core",
+    "crates/nexy-minecraft",
+    "crates/nexy-mods",
+    "crates/nexy-accounts",
+    "crates/nexy-settings",
+    "crates/nexy-servers",
+    "crates/nexy-ui",
+    "crates/nexy-app",
+]
+
+[workspace.package]
+version = "2.0.0"
+edition = "2021"
+license = "MIT"
+authors = ["Nexysito"]
+
+[workspace.dependencies]
+# Core
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "1.0"
+uuid = { version = "1.10", features = ["serde", "v4", "v7"] }
+chrono = { version = "0.4", features = ["serde"] }
+md5 = "0.7"
+
+# Async / HTTP
+reqwest = { version = "0.12", features = ["json", "rustls-tls", "blocking", "cookies"] }
+tokio = { version = "1.40", features = ["rt-multi-thread", "macros", "time", "fs", "process", "sync"] }
+
+# Filesystem
+directories = "5.0"
+walkdir = "2.5"
+
+# Crypto / Hash
+sha1 = "0.10"
+sha2 = "0.10"
+hex = "0.4"
+zip = { version = "2.2", default-features = false, features = ["deflate"] }
+
+# GUI
+eframe = { version = "0.30", features = ["default", "accesskit", "persistence"] }
+egui = "0.30"
+
+# Utils
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+once_cell = "1.19"
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+opt-level = "s"
+panic = "abort"
+
+[profile.dev]
+debug = true

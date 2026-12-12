@@ -1,0 +1,19 @@
+﻿[package]
+name = "nexy-servers"
+version = { workspace = true }
+edition = { workspace = true }
+license = { workspace = true }
+authors = { workspace = true }
+description = "Server list, status ping and local servers for NexyLauncher"
+
+[dependencies]
+nexy-core = { path = "../nexy-core" }
+nexy-minecraft = { path = "../nexy-minecraft" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+reqwest = { workspace = true }
+tokio = { workspace = true }
+uuid = { workspace = true }
+chrono = { workspace = true }
+tracing = { workspace = true }

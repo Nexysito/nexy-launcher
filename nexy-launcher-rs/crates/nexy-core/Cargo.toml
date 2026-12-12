@@ -1,0 +1,18 @@
+[package]
+name = "nexy-core"
+version = { workspace = true }
+edition = { workspace = true }
+license = { workspace = true }
+authors = { workspace = true }
+description = "Core domain types for NexyLauncher"
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+uuid = { workspace = true }
+chrono = { workspace = true }
+md5 = { workspace = true }
+directories = { workspace = true }
+once_cell = { workspace = true }
+# reqwest removido - las verificaciones de update van en nexy-app

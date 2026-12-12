@@ -1,0 +1,21 @@
+﻿[package]
+name = "nexy-app"
+version = { workspace = true }
+edition = { workspace = true }
+license = { workspace = true }
+authors = { workspace = true }
+description = "NexyLauncher desktop application"
+
+[[bin]]
+name = "nexy-launcher"
+path = "src/main.rs"
+
+[dependencies]
+nexy-core = { path = "../nexy-core" }
+nexy-ui = { path = "../nexy-ui" }
+nexy-settings = { path = "../nexy-settings" }
+eframe = { workspace = true }
+egui = { workspace = true }
+image = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
