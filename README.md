@@ -1,5 +1,8 @@
 # NexyLauncher 2.0
 
+[![Última versión](https://img.shields.io/github/v/release/Nexysito/nexy-launcher?label=descarga&color=4c9be8)](https://github.com/Nexysito/nexy-launcher/releases/latest)
+[![Licencia](https://img.shields.io/github/license/Nexysito/nexy-launcher?color=4c9be8)](LICENSE)
+
 Launcher de escritorio para **Minecraft: Java Edition** con **cuentas offline y cuentas Microsoft**, reescrito desde cero en **Rust** con una interfaz nativa **egui/eframe**. Instancias aisladas, cargadores de mods, mods de Modrinth y CurseForge, servidores, servidores locales, contenido local, copias de mundos y un asistente de IA.
 
 **[Descargar NexyLauncher 2.0 para Windows](https://github.com/Nexysito/nexy-launcher/releases/latest)**
