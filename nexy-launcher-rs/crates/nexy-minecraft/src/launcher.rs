@@ -21,6 +21,7 @@ use nexy_core::JavaInstallation;
 
 use crate::arguments::{split_arguments, ArgumentContext, ArgumentParser};
 use crate::install::{safe_version_id, PreparedVersion, VersionInstaller};
+use crate::loader::loader_version_id;
 use crate::version::{ArgumentValue, Version};
 
 const MAIN_CLASS_FALLBACK: &str = "net.minecraft.client.main.Main";
@@ -63,7 +64,7 @@ impl LaunchConfig {
     ) -> Result<Self> {
         let game_dir = instance.game_root.clone();
         let installer = VersionInstaller::new(game_dir.clone());
-        let version_id = launch_version_id(instance, &installer);
+        let version_id = launch_version_id(instance, &installer)?;
         let prepared = installer.ensure(&version_id, &progress).await?;
 
         let memory = effective_memory(instance, settings);
@@ -447,34 +448,34 @@ fn build_game_args(
 
 /// Resolves the id that should be launched for an instance.
 ///
-/// Vanilla instances launch their version directly. Loader instances may have
-/// been installed with a composed id (`fabric-loader-…`), which is preferred
-/// when the corresponding `version.json` exists.
-fn launch_version_id(instance: &Instance, installer: &VersionInstaller) -> String {
-    if instance.loader == InstanceLoader::Vanilla || instance.loader_version.trim().is_empty() {
-        return instance.version.clone();
+/// Vanilla instances launch their version directly. Loader instances must have
+/// their loader profile installed; falling back to the vanilla version here
+/// would silently launch the wrong game.
+fn launch_version_id(instance: &Instance, installer: &VersionInstaller) -> Result<String> {
+    if instance.loader == InstanceLoader::Vanilla {
+        return Ok(instance.version.clone());
     }
 
     let loader_version = instance.loader_version.trim();
-    let candidates: Vec<String> = match &instance.loader {
-        InstanceLoader::Fabric => vec![format!(
-            "fabric-loader-{loader_version}-{}",
+    if loader_version.is_empty() {
+        return Err(NexyError::Other(format!(
+            "falta la versión del cargador {} para Minecraft {}",
+            instance.loader.display_name(),
             instance.version
-        )],
-        InstanceLoader::Quilt => vec![format!(
-            "quilt-loader-{loader_version}-{}",
-            instance.version
-        )],
-        InstanceLoader::Forge => vec![
-            format!("{}-forge-{loader_version}", instance.version),
-            format!("forge-{loader_version}"),
-        ],
-        InstanceLoader::NeoForge => vec![
-            format!("{}-neoforge-{loader_version}", instance.version),
-            format!("neoforge-{loader_version}"),
-        ],
-        _ => Vec::new(),
-    };
+        )));
+    }
+    let mut candidates: Vec<String> =
+        loader_version_id(instance.loader.clone(), &instance.version, loader_version)
+            .into_iter()
+            .collect();
+    match &instance.loader {
+        InstanceLoader::Forge => candidates.push(format!("forge-{loader_version}")),
+        InstanceLoader::NeoForge => {
+            candidates.push(format!("{}-neoforge-{loader_version}", instance.version));
+            candidates.push(format!("neoforge-{loader_version}"));
+        }
+        _ => {}
+    }
 
     for candidate in candidates {
         let safe = safe_version_id(&candidate);
@@ -483,11 +484,16 @@ fn launch_version_id(instance: &Instance, installer: &VersionInstaller) -> Strin
             .join(&safe)
             .join(format!("{safe}.json"));
         if path.exists() {
-            return candidate;
+            return Ok(candidate);
         }
     }
 
-    instance.version.clone()
+    Err(NexyError::Other(format!(
+        "no se encontró el perfil del cargador {} {} instalado para Minecraft {}",
+        instance.loader.display_name(),
+        loader_version,
+        instance.version
+    )))
 }
 
 fn join_paths(paths: &[PathBuf]) -> String {

@@ -32,8 +32,22 @@ pub enum TaskResult {
     ModInstalled(String),
     ContentPackInstalled(String),
     PerformanceBundleInstalled(String),
-    LoaderVersion(String),
-    LoaderVersions(Vec<String>),
+    LoaderVersion {
+        request_id: u64,
+        version: String,
+    },
+    LoaderVersions {
+        request_id: u64,
+        versions: Vec<String>,
+    },
+    LoaderVersionsFailed {
+        request_id: u64,
+        message: String,
+    },
+    InstanceLoaderVersion {
+        instance_id: Uuid,
+        loader_version: String,
+    },
     ConsoleLine(String),
     LogUploaded(String),
     AiReply(String),

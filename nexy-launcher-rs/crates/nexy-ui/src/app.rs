@@ -202,9 +202,9 @@ impl NexyApp {
             let Some(tag) = payload.get("tag_name").and_then(|v| v.as_str()) else {
                 return;
             };
-            let version = tag.trim_start_matches('v').to_string();
+            let version = tag.trim_start_matches(['v', 'V']).to_string();
             let current = env!("CARGO_PKG_VERSION");
-            if version != current && version != dismissed {
+            if is_newer_version(&version, current) && version != dismissed {
                 let _ = tx.send(TaskResult::UpdateAvailable(version));
             }
         });
@@ -787,9 +787,6 @@ impl NexyApp {
 
     /// Looks up the newest loader version for the instance dialog.
     pub(crate) fn detect_loader_version(&mut self) {
-        if self.state.loader_version_loading {
-            return;
-        }
         let loader_name = LOADERS
             .get(self.state.new_instance_loader)
             .copied()
@@ -807,22 +804,36 @@ impl NexyApp {
             return;
         }
 
+        self.state.loader_versions_request = self.state.loader_versions_request.wrapping_add(1);
+        let request_id = self.state.loader_versions_request;
         self.state.loader_version_loading = true;
         let tx = self.tx.clone();
         self.runtime.spawn(async move {
-            match LoaderInstaller::available_versions(&loader, &game_version).await {
-                Ok(versions) => {
-                    let _ = tx.send(TaskResult::LoaderVersions(versions));
+            match nexy_minecraft::latest_loader_version(&loader, &game_version).await {
+                Ok(version) => {
+                    let _ = tx.send(TaskResult::LoaderVersion {
+                        request_id,
+                        version,
+                    });
                 }
                 Err(error) => {
-                    let _ = tx.send(TaskResult::Error(format!("cargador: {error}")));
+                    let _ = tx.send(TaskResult::LoaderVersionsFailed {
+                        request_id,
+                        message: format!("cargador: {error}"),
+                    });
                 }
             }
         });
     }
 
+    /// Invalidates any in-flight loader version request.
+    pub(crate) fn cancel_loader_version_request(&mut self) {
+        self.state.loader_versions_request = self.state.loader_versions_request.wrapping_add(1);
+        self.state.loader_version_loading = false;
+    }
+
     pub(crate) fn load_loader_versions(&mut self) {
-        if self.state.loader_version_loading || self.state.new_instance_loader == 0 {
+        if self.state.new_instance_loader == 0 {
             return;
         }
         let loader_name = LOADERS
@@ -841,15 +852,23 @@ impl NexyApp {
             return;
         }
 
+        self.state.loader_versions_request = self.state.loader_versions_request.wrapping_add(1);
+        let request_id = self.state.loader_versions_request;
         self.state.loader_version_loading = true;
         let tx = self.tx.clone();
         self.runtime.spawn(async move {
             match LoaderInstaller::available_versions(&loader, &game_version).await {
                 Ok(versions) => {
-                    let _ = tx.send(TaskResult::LoaderVersions(versions));
+                    let _ = tx.send(TaskResult::LoaderVersions {
+                        request_id,
+                        versions,
+                    });
                 }
                 Err(error) => {
-                    let _ = tx.send(TaskResult::Error(format!("cargador: {error}")));
+                    let _ = tx.send(TaskResult::LoaderVersionsFailed {
+                        request_id,
+                        message: format!("cargador: {error}"),
+                    });
                 }
             }
         });
@@ -1454,7 +1473,7 @@ impl NexyApp {
             return;
         }
 
-        let Some(instance) = self.state.active_instance().cloned() else {
+        let Some(mut instance) = self.state.active_instance().cloned() else {
             self.toast(ToastKind::Error, self.tr("app.no_instance"));
             return;
         };
@@ -1609,18 +1628,40 @@ impl NexyApp {
             }
 
             // Loader instances need their loader installed (or repaired) before
-            // the version chain can be resolved and launched.
-            if instance.loader != InstanceLoader::Vanilla
-                && !instance.loader_version.trim().is_empty()
-            {
-                let installer = nexy_minecraft::LoaderInstaller::new(instance.game_root.clone());
-                if let Err(error) = installer.install(&instance, &java, &progress).await {
-                    let _ = tx.send(TaskResult::LaunchFinished {
-                        success: false,
-                        message: error.to_string(),
-                        elapsed_seconds: 0,
-                    });
-                    return;
+            // the version chain can be resolved and launched. Empty or invalid
+            // versions (for example migrated from Electron) are replaced with
+            // the newest compatible loader version and persisted.
+            if instance.loader != InstanceLoader::Vanilla {
+                let installer = LoaderInstaller::new(instance.game_root.clone());
+                match installer
+                    .install_or_repair(&instance, &java, &progress)
+                    .await
+                {
+                    Ok(outcome) => {
+                        if outcome.repaired || outcome.loader_version != instance.loader_version {
+                            instance.loader_version = outcome.loader_version.clone();
+                            if let Some(entry) = settings
+                                .instances
+                                .iter_mut()
+                                .find(|candidate| candidate.id == instance.id)
+                            {
+                                entry.loader_version = outcome.loader_version.clone();
+                            }
+                            settings.last_loader_version = outcome.loader_version.clone();
+                            let _ = tx.send(TaskResult::InstanceLoaderVersion {
+                                instance_id: instance.id,
+                                loader_version: outcome.loader_version,
+                            });
+                        }
+                    }
+                    Err(error) => {
+                        let _ = tx.send(TaskResult::LaunchFinished {
+                            success: false,
+                            message: error.to_string(),
+                            elapsed_seconds: 0,
+                        });
+                        return;
+                    }
                 }
             }
 
@@ -2304,22 +2345,72 @@ impl NexyApp {
                     );
                     self.refresh_mods();
                 }
-                TaskResult::LoaderVersion(version) => {
-                    self.state.loader_version_loading = false;
-                    self.state.new_instance_loader_version = version.clone();
-                    self.toast(
-                        ToastKind::Success,
-                        format!("Cargador más reciente: {version}"),
-                    );
-                }
-                TaskResult::LoaderVersions(versions) => {
-                    self.state.loader_version_loading = false;
-                    let first = versions.first().cloned();
-                    self.state.new_instance_loader_versions = versions;
-                    if let Some(first) = first {
-                        self.state.new_instance_loader_version = first;
+                TaskResult::LoaderVersion {
+                    request_id,
+                    version,
+                } => {
+                    if request_id == self.state.loader_versions_request {
+                        self.state.loader_version_loading = false;
+                        self.state.new_instance_loader_version = version.clone();
+                        if !self
+                            .state
+                            .new_instance_loader_versions
+                            .iter()
+                            .any(|candidate| candidate == &version)
+                        {
+                            self.state
+                                .new_instance_loader_versions
+                                .insert(0, version.clone());
+                        }
+                        self.toast(
+                            ToastKind::Success,
+                            format!("Cargador más reciente: {version}"),
+                        );
                     }
-                    self.toast(ToastKind::Success, self.tr("toast.versions_loaded"));
+                }
+                TaskResult::LoaderVersions {
+                    request_id,
+                    versions,
+                } => {
+                    if request_id == self.state.loader_versions_request {
+                        self.state.loader_version_loading = false;
+                        let current = self.state.new_instance_loader_version.trim().to_string();
+                        let current_is_valid =
+                            !current.is_empty() && versions.iter().any(|v| v == &current);
+                        let first = versions.first().cloned();
+                        self.state.new_instance_loader_versions = versions;
+                        if !current_is_valid {
+                            if let Some(first) = first {
+                                self.state.new_instance_loader_version = first;
+                            }
+                        }
+                        self.toast(ToastKind::Success, self.tr("toast.versions_loaded"));
+                    }
+                }
+                TaskResult::LoaderVersionsFailed {
+                    request_id,
+                    message,
+                } => {
+                    if request_id == self.state.loader_versions_request {
+                        self.state.loader_version_loading = false;
+                        self.toast(ToastKind::Error, message);
+                    }
+                }
+                TaskResult::InstanceLoaderVersion {
+                    instance_id,
+                    loader_version,
+                } => {
+                    if let Some(instance) = self
+                        .state
+                        .settings
+                        .instances
+                        .iter_mut()
+                        .find(|instance| instance.id == instance_id)
+                    {
+                        instance.loader_version = loader_version.clone();
+                    }
+                    self.state.settings.last_loader_version = loader_version;
+                    self.persist_settings();
                 }
                 TaskResult::WorldsBackedUp(path) => match path {
                     Some(path) => {
@@ -2896,6 +2987,9 @@ impl NexyApp {
                         self.state.new_instance_loader_version.clear();
                         self.state.new_instance_loader_versions.clear();
                         self.state.new_instance_loader_requested = false;
+                        self.cancel_loader_version_request();
+                        self.state.new_instance_loader_requested =
+                            self.state.new_instance_loader != 0;
                         self.load_loader_versions();
                     }
                 });
@@ -2925,6 +3019,8 @@ impl NexyApp {
                         self.state.new_instance_loader_version.clear();
                         self.state.new_instance_loader_versions.clear();
                         self.state.new_instance_loader_requested = false;
+                        self.cancel_loader_version_request();
+                        self.state.new_instance_loader_requested = true;
                         self.load_loader_versions();
                     }
                 });
@@ -4142,6 +4238,38 @@ fn is_g1gc_tuning_arg(argument: &str) -> bool {
         )
 }
 
+/// Returns `true` when `remote` is strictly newer than `current`.
+///
+/// Used before offering a launcher update so an older (or equal) release tag
+/// is never shown as an available update. Pre-release/build suffixes are
+/// ignored when comparing the numeric components.
+fn is_newer_version(remote: &str, current: &str) -> bool {
+    fn parse(version: &str) -> Option<Vec<u64>> {
+        let raw = version.trim().trim_start_matches(['v', 'V']);
+        let core = raw.split(['-', '+']).next().unwrap_or(raw);
+        let parts: Option<Vec<u64>> = core
+            .split('.')
+            .map(|part| part.trim().parse::<u64>().ok())
+            .collect();
+        parts.filter(|parts| !parts.is_empty())
+    }
+
+    let Some(remote) = parse(remote) else {
+        return false;
+    };
+    let Some(current) = parse(current) else {
+        return false;
+    };
+    for index in 0..remote.len().max(current.len()) {
+        let left = remote.get(index).copied().unwrap_or(0);
+        let right = current.get(index).copied().unwrap_or(0);
+        if left != right {
+            return left > right;
+        }
+    }
+    false
+}
+
 fn merge_optimized_jvm_args(current: &str, max_memory_gb: u32) -> String {
     let mut args = nexy_minecraft::arguments::split_arguments(current);
     args.retain(|argument| !is_g1gc_tuning_arg(argument));
@@ -4149,4 +4277,26 @@ fn merge_optimized_jvm_args(current: &str, max_memory_gb: u32) -> String {
         max_memory_gb,
     ));
     args.join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_newer_version;
+
+    #[test]
+    fn update_check_never_offers_older_or_equal_versions() {
+        assert!(!is_newer_version("1.1.0", "2.0.0"));
+        assert!(!is_newer_version("2.0.0", "2.0.0"));
+        assert!(!is_newer_version("v2.0.0", "2.0.0"));
+        assert!(!is_newer_version("", "2.0.0"));
+        assert!(!is_newer_version("not-a-version", "2.0.0"));
+    }
+
+    #[test]
+    fn update_check_offers_newer_versions() {
+        assert!(is_newer_version("2.0.1", "2.0.0"));
+        assert!(is_newer_version("2.1.0", "2.0.9"));
+        assert!(is_newer_version("v3.0.0", "2.0.0"));
+        assert!(is_newer_version("2.0.0.1", "2.0.0"));
+    }
 }

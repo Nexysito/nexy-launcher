@@ -27,6 +27,18 @@ pub struct LoaderInstaller {
     http: reqwest::Client,
 }
 
+/// Result of resolving and installing the loader for an instance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoaderInstallOutcome {
+    /// Version id that should be launched.
+    pub version_id: String,
+    /// Loader version actually installed. May differ from the value stored on
+    /// the instance when an empty or incompatible version was repaired.
+    pub loader_version: String,
+    /// Whether the stored loader version changed and should be persisted.
+    pub repaired: bool,
+}
+
 impl LoaderInstaller {
     pub fn new(game_root: impl Into<PathBuf>) -> Self {
         let http = reqwest::Client::builder()
@@ -52,8 +64,15 @@ impl LoaderInstaller {
         progress: impl Fn(String) + Send + Sync,
     ) -> Result<String> {
         let loader_version = instance.loader_version.trim();
-        if instance.loader == InstanceLoader::Vanilla || loader_version.is_empty() {
+        if instance.loader == InstanceLoader::Vanilla {
             return Ok(instance.version.clone());
+        }
+        if loader_version.is_empty() {
+            return Err(NexyError::Other(format!(
+                "falta la versión del cargador {} para Minecraft {}",
+                instance.loader.display_name(),
+                instance.version
+            )));
         }
 
         match &instance.loader {
@@ -85,6 +104,91 @@ impl LoaderInstaller {
         }
     }
 
+    /// Installs the loader configured on `instance`, automatically repairing an
+    /// empty or incompatible stored loader version.
+    ///
+    /// Loader versions imported from older launcher versions (or left empty)
+    /// used to make launches fail with a 4xx response from the loader metadata
+    /// service. This resolves a compatible version first and retries once.
+    pub async fn install_or_repair(
+        &self,
+        instance: &Instance,
+        java: &JavaInstallation,
+        progress: impl Fn(String) + Send + Sync,
+    ) -> Result<LoaderInstallOutcome> {
+        if instance.loader == InstanceLoader::Vanilla {
+            return Ok(LoaderInstallOutcome {
+                version_id: instance.version.clone(),
+                loader_version: instance.loader_version.trim().to_string(),
+                repaired: false,
+            });
+        }
+
+        let stored = instance.loader_version.trim().to_string();
+        let mut target = stored.clone();
+        let mut repaired = false;
+
+        if target.is_empty() {
+            target = latest_loader_version(&instance.loader, &instance.version).await?;
+            repaired = true;
+        } else if matches!(
+            instance.loader,
+            InstanceLoader::Fabric | InstanceLoader::Quilt | InstanceLoader::NeoForge
+        ) {
+            // These loaders expose their complete list of compatible
+            // versions. If the stored one is absent (for example an invalid
+            // version migrated from Electron), move to the newest supported.
+            if let Ok(available) =
+                available_loader_versions(&instance.loader, &instance.version).await
+            {
+                if !available.is_empty() && !available.iter().any(|version| version == &target) {
+                    let latest = latest_loader_version(&instance.loader, &instance.version)
+                        .await
+                        .unwrap_or_else(|_| available[0].clone());
+                    progress(format!(
+                        "La versión «{target}» de {} no es compatible con Minecraft {}; usando {latest}.",
+                        instance.loader.display_name(),
+                        instance.version
+                    ));
+                    target = latest;
+                    repaired = true;
+                }
+            }
+        }
+
+        let mut candidate = instance.clone();
+        candidate.loader_version = target.clone();
+        match self.install(&candidate, java, &progress).await {
+            Ok(version_id) => Ok(LoaderInstallOutcome {
+                version_id,
+                loader_version: target.clone(),
+                repaired: repaired || target != stored,
+            }),
+            Err(first_error) => {
+                // Forge has no complete version listing, so an invalid stored
+                // version only surfaces when installing it fails. Retry once
+                // with the newest version in that case.
+                if let Ok(latest) = latest_loader_version(&instance.loader, &instance.version).await
+                {
+                    if latest != target {
+                        progress(format!(
+                            "La versión «{target}» de {} no está disponible; probando con {latest}.",
+                            instance.loader.display_name()
+                        ));
+                        candidate.loader_version = latest.clone();
+                        let version_id = self.install(&candidate, java, &progress).await?;
+                        return Ok(LoaderInstallOutcome {
+                            version_id,
+                            loader_version: latest,
+                            repaired: true,
+                        });
+                    }
+                }
+                Err(first_error)
+            }
+        }
+    }
+
     // ------------------------------------------------------------ fabric/quilt
 
     async fn install_fabric_like(
@@ -94,6 +198,30 @@ impl LoaderInstaller {
         loader_version: &str,
         progress: &(impl Fn(String) + Send + Sync),
     ) -> Result<String> {
+        let prefix = if base.contains("quilt") {
+            "quilt"
+        } else {
+            "fabric"
+        };
+        let expected_id = format!("{prefix}-loader-{loader_version}-{mc_version}");
+        let expected_safe = safe_version_id(&expected_id);
+        let expected_path = self
+            .versions_dir()
+            .join(&expected_safe)
+            .join(format!("{expected_safe}.json"));
+        if let Ok(text) = std::fs::read_to_string(&expected_path) {
+            if let Ok(existing) = serde_json::from_str::<serde_json::Value>(&text) {
+                let has_main_class = existing
+                    .get("mainClass")
+                    .and_then(|value| value.as_str())
+                    .is_some_and(|value| !value.trim().is_empty());
+                if has_main_class {
+                    progress(format!("Cargador ya instalado: {expected_id}"));
+                    return Ok(expected_id);
+                }
+            }
+        }
+
         progress(format!(
             "Descargando el perfil del cargador para Minecraft {mc_version}…"
         ));
@@ -122,16 +250,7 @@ impl LoaderInstaller {
             .get("id")
             .and_then(|value| value.as_str())
             .map(str::to_string)
-            .unwrap_or_else(|| {
-                format!(
-                    "{}-loader-{loader_version}-{mc_version}",
-                    if base.contains("quilt") {
-                        "quilt"
-                    } else {
-                        "fabric"
-                    }
-                )
-            });
+            .unwrap_or_else(|| expected_id.clone());
 
         let safe = safe_version_id(&id);
         let dir = self.versions_dir().join(&safe);
@@ -441,8 +560,8 @@ pub async fn available_loader_versions(
             let entries: Vec<LoaderEntry> = fetch_json(&http, &url).await?;
             let mut versions: Vec<String> = entries
                 .into_iter()
-                .map(|entry| entry.version)
-                .filter(|v| !v.is_empty())
+                .map(|entry| entry.loader.version)
+                .filter(|v| !v.trim().is_empty())
                 .collect();
             versions.sort_by(|a, b| version_key(b).cmp(&version_key(a)));
             if versions.is_empty() {
@@ -457,8 +576,8 @@ pub async fn available_loader_versions(
             let entries: Vec<LoaderEntry> = fetch_json(&http, &url).await?;
             let mut versions: Vec<String> = entries
                 .into_iter()
-                .map(|entry| entry.version)
-                .filter(|v| !v.is_empty())
+                .map(|entry| entry.loader.version)
+                .filter(|v| !v.trim().is_empty())
                 .collect();
             versions.sort_by(|a, b| version_key(b).cmp(&version_key(a)));
             if versions.is_empty() {
@@ -546,23 +665,15 @@ pub async fn latest_loader_version(loader: &InstanceLoader, mc_version: &str) ->
         InstanceLoader::Fabric => {
             let url = format!("https://meta.fabricmc.net/v2/versions/loader/{mc_version}");
             let entries: Vec<LoaderEntry> = fetch_json(&http, &url).await?;
-            entries
-                .iter()
-                .find(|entry| entry.stable)
-                .or_else(|| entries.first())
-                .map(|entry| entry.version.clone())
-                .ok_or_else(|| {
-                    NexyError::Other(format!(
-                        "Fabric no publica cargadores para Minecraft {mc_version}"
-                    ))
-                })
+            loader_version_from_entries("Fabric", mc_version, entries)
         }
         InstanceLoader::Quilt => {
             let url = format!("https://meta.quiltmc.org/v3/versions/loader/{mc_version}");
             let entries: Vec<LoaderEntry> = fetch_json(&http, &url).await?;
             entries
-                .first()
-                .map(|entry| entry.version.clone())
+                .into_iter()
+                .map(|entry| entry.loader.version)
+                .find(|version| !version.trim().is_empty())
                 .ok_or_else(|| {
                     NexyError::Other(format!(
                         "Quilt no publica cargadores para Minecraft {mc_version}"
@@ -635,9 +746,42 @@ pub async fn latest_loader_version(loader: &InstanceLoader, mc_version: &str) ->
 #[derive(Debug, serde::Deserialize)]
 struct LoaderEntry {
     #[serde(default)]
+    loader: LoaderInfo,
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+struct LoaderInfo {
+    #[serde(default)]
     version: String,
     #[serde(default)]
     stable: bool,
+}
+
+/// Meta endpoints nest the loader build under `loader`; prefer the newest
+/// stable release and fall back to the first published build.
+fn loader_version_from_entries(
+    loader_name: &str,
+    mc_version: &str,
+    entries: Vec<LoaderEntry>,
+) -> Result<String> {
+    let mut fallback: Option<String> = None;
+    for entry in entries {
+        let version = entry.loader.version;
+        if version.trim().is_empty() {
+            continue;
+        }
+        if entry.loader.stable {
+            return Ok(version);
+        }
+        if fallback.is_none() {
+            fallback = Some(version);
+        }
+    }
+    fallback.ok_or_else(|| {
+        NexyError::Other(format!(
+            "{loader_name} no publica cargadores para Minecraft {mc_version}"
+        ))
+    })
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -772,4 +916,35 @@ where
         }
     }
     lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_nested_fabric_loader_entries() {
+        let json = r#"[
+            {"loader":{"version":"0.21.0-beta.1","stable":false}},
+            {"loader":{"version":"0.20.1","stable":true}},
+            {"loader":{"version":"0.20.0","stable":true}}
+        ]"#;
+        let entries: Vec<LoaderEntry> = serde_json::from_str(json).expect("valid entries");
+        assert_eq!(entries[0].loader.version, "0.21.0-beta.1");
+        assert!(!entries[0].loader.stable);
+        assert_eq!(
+            loader_version_from_entries("Fabric", "1.21.4", entries).expect("version"),
+            "0.20.1"
+        );
+    }
+
+    #[test]
+    fn falls_back_when_no_stable_loader_entry() {
+        let json = r#"[{"loader":{"version":"0.21.0-beta.1","stable":false}}]"#;
+        let entries: Vec<LoaderEntry> = serde_json::from_str(json).expect("valid entries");
+        assert_eq!(
+            loader_version_from_entries("Fabric", "1.21.4", entries).expect("version"),
+            "0.21.0-beta.1"
+        );
+    }
 }

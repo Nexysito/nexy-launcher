@@ -15,7 +15,10 @@ pub use backup::backup_worlds;
 pub use install::{safe_version_id, PreparedVersion, VersionInstaller};
 pub use java_resolver::{download_jre, JavaResolution, JavaResolver};
 pub use launcher::{launch_minecraft, launch_minecraft_sync, LaunchConfig, LaunchResult};
-pub use loader::{available_loader_versions, loader_version_id, LoaderInstaller};
+pub use loader::{
+    available_loader_versions, latest_loader_version, loader_version_id, LoaderInstallOutcome,
+    LoaderInstaller,
+};
 pub use version::{Version, VersionLibrary, VersionLogging, VersionManifest, VersionType};
 
 use nexy_core::error::Result;
